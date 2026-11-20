@@ -20,6 +20,10 @@
 package virtwrap
 
 import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -44,6 +48,7 @@ import (
 	"kubevirt.io/kubevirt/pkg/pointer"
 	"kubevirt.io/kubevirt/pkg/safepath"
 	"kubevirt.io/kubevirt/pkg/storage/volumepath"
+	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/agent"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
 )
 
@@ -80,6 +85,7 @@ var _ = Describe("OpenVMM manager", func() {
 		manager.diskPath = func(int) string { return diskPath }
 		manager.kernelPath = func(string) string { return kernelPath }
 		manager.consoleDir = filepath.Join(tempDir, "console")
+		manager.socketsDir = filepath.Join(tempDir, "sockets")
 		return manager, diskPath
 	}
 
@@ -127,6 +133,46 @@ var _ = Describe("OpenVMM manager", func() {
 
 	It("uses the default logging policy without launcher options", func() {
 		Expect(openVMMSerialLogEnabled(newVMI(), nil)).To(BeTrue())
+	})
+
+	DescribeTable("always configures COM2 to listen on a UNIX socket",
+		func(uefiBoot, serialConsoleEnabled bool) {
+			manager, _ := newManager(GinkgoT().TempDir())
+			vmi := newVMI()
+			if uefiBoot {
+				vmi.Spec.Domain.Firmware = &v1.Firmware{
+					Bootloader: &v1.Bootloader{EFI: &v1.EFI{SecureBoot: pointer.P(false)}},
+				}
+			}
+			vmi.Spec.Domain.Devices.AutoattachSerialConsole = pointer.P(serialConsoleEnabled)
+			vmi.Spec.Domain.Devices.LogSerialConsole = pointer.P(false)
+			vmi.Spec.Domain.Devices.AutoattachGraphicsDevice = pointer.P(false)
+			options := &cmdv1.VirtualMachineOptions{ClusterConfig: &cmdv1.ClusterConfig{
+				SerialConsoleLogDisabled: true,
+			}}
+
+			_, args, err := manager.buildDomainAndCommand(vmi, options)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(args[len(args)-4:]).To(Equal([]string{
+				"--com1", "listen=" + filepath.Join(manager.consoleDir, "test-uid", openVMMSerialSocket),
+				"--com2", "listen=" + filepath.Join(manager.socketsDir, openVMMCOM2Socket),
+			}))
+			info, err := os.Stat(manager.socketsDir)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(info.IsDir()).To(BeTrue())
+		},
+		Entry("kernel boot with serial console enabled", false, true),
+		Entry("kernel boot with serial console disabled", false, false),
+		Entry("UEFI boot with serial console enabled", true, true),
+		Entry("UEFI boot with serial console disabled", true, false),
+	)
+
+	It("reports failure to create the COM2 socket directory", func() {
+		manager, diskPath := newManager(GinkgoT().TempDir())
+		manager.socketsDir = filepath.Join(diskPath, "sockets")
+
+		_, _, err := manager.buildDomainAndCommand(newVMI(), nil)
+		Expect(err).To(MatchError(ContainSubstring("failed to create OpenVMM socket directory")))
 	})
 
 	It("rolls back the serial broker when OpenVMM cannot start", func() {
@@ -695,5 +741,210 @@ var _ = Describe("OpenVMM manager", func() {
 			Expect(err).ToNot(HaveOccurred())
 		}
 		Expect(starts.Load()).To(Equal(int32(1)))
+	})
+
+	Describe("guest execution", func() {
+		newRunningManager := func() *OpenVMMDomainManager {
+			manager, _ := newManager(GinkgoT().TempDir())
+			domain, _, err := manager.buildDomainAndCommand(newVMI(), nil)
+			Expect(err).ToNot(HaveOccurred())
+			manager.domain = domain
+			manager.state = openVMMRunning
+			return manager
+		}
+
+		startGuestAgent := func(manager *OpenVMMDomainManager, handler func(net.Conn, *json.Decoder)) {
+			listener, err := net.Listen("unix", filepath.Join(manager.socketsDir, openVMMCOM2Socket))
+			Expect(err).ToNot(HaveOccurred())
+			done := make(chan struct{})
+			DeferCleanup(func() {
+				Expect(listener.Close()).To(Succeed())
+				Eventually(done).Should(BeClosed())
+			})
+			go func() {
+				defer GinkgoRecover()
+				defer close(done)
+				conn, err := listener.Accept()
+				Expect(err).ToNot(HaveOccurred())
+				defer conn.Close()
+				Expect(conn.SetDeadline(time.Now().Add(5 * time.Second))).To(Succeed())
+				handler(conn, json.NewDecoder(conn))
+			}()
+		}
+
+		It("sends guest-exec without a handshake, waits for replies, polls the returned PID, and decodes stdout and stderr", func() {
+			manager := newRunningManager()
+			command := `C:\Windows\System32\cmd.exe`
+			args := []string{"/c", "echo \"hello\"\nnext", `C:\Program Files\app`}
+			startGuestAgent(manager, func(conn net.Conn, decoder *json.Decoder) {
+				var request struct {
+					Execute   string `json:"execute"`
+					Arguments struct {
+						Path          string   `json:"path"`
+						Arg           []string `json:"arg"`
+						CaptureOutput bool     `json:"capture-output"`
+					} `json:"arguments"`
+				}
+				Expect(decoder.Decode(&request)).To(Succeed())
+				Expect(request.Execute).To(Equal("guest-exec"))
+				Expect(request.Arguments.Path).To(Equal(command))
+				Expect(request.Arguments.Arg).To(Equal(args))
+				Expect(request.Arguments.CaptureOutput).To(BeTrue())
+				_, err := io.WriteString(conn, `{"return":`)
+				Expect(err).ToNot(HaveOccurred())
+				time.Sleep(30 * time.Millisecond)
+				_, err = io.WriteString(conn, "{\"pid\":42}}\n")
+				Expect(err).ToNot(HaveOccurred())
+				for i := range 2 {
+					var statusRequest struct {
+						Execute   string `json:"execute"`
+						Arguments struct {
+							PID int `json:"pid"`
+						} `json:"arguments"`
+					}
+					Expect(decoder.Decode(&statusRequest)).To(Succeed())
+					Expect(statusRequest.Execute).To(Equal("guest-exec-status"))
+					Expect(statusRequest.Arguments.PID).To(Equal(42))
+					if i == 0 {
+						_, err = io.WriteString(conn, "{\"return\":{\"exited\":false}}\n")
+					} else {
+						_, err = fmt.Fprintf(conn, "{\"return\":{\"exited\":true,\"exitcode\":0,\"out-data\":%q,\"err-data\":%q}}\n", base64.StdEncoding.EncodeToString([]byte("guest output\r\n")), base64.StdEncoding.EncodeToString([]byte("guest diagnostic\r\n")))
+					}
+					Expect(err).ToNot(HaveOccurred())
+				}
+			})
+
+			output, stderr, err := manager.Exec(manager.domain.Spec.Name, command, args, 2)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(output).To(Equal("guest output\r\n"))
+			Expect(stderr).To(Equal("guest diagnostic\r\n"))
+		})
+
+		DescribeTable("propagates guest and protocol failures",
+			func(execReply, statusReply, expectedOutput, expectedStderr, expectedError string, expectedExitCode int) {
+				manager := newRunningManager()
+				startGuestAgent(manager, func(conn net.Conn, decoder *json.Decoder) {
+					var request json.RawMessage
+					Expect(decoder.Decode(&request)).To(Succeed())
+					_, err := io.WriteString(conn, execReply+"\n")
+					Expect(err).ToNot(HaveOccurred())
+					if statusReply != "" {
+						Expect(decoder.Decode(&request)).To(Succeed())
+						_, err = io.WriteString(conn, statusReply+"\n")
+						Expect(err).ToNot(HaveOccurred())
+					}
+				})
+
+				output, stderr, err := manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, 2)
+				Expect(output).To(Equal(expectedOutput))
+				Expect(stderr).To(Equal(expectedStderr))
+				if expectedExitCode != 0 {
+					var exitCode agent.ExecExitCode
+					Expect(errors.As(err, &exitCode)).To(BeTrue())
+					Expect(exitCode.ExitCode).To(Equal(expectedExitCode))
+				} else {
+					Expect(err).To(MatchError(ContainSubstring(expectedError)))
+				}
+			},
+			Entry("nonzero exit code retains stdout", `{"return":{"pid":42}}`, `{"return":{"exited":true,"exitcode":7,"out-data":"b3V0cHV0"}}`, "output", "", "", 7),
+			Entry("nonzero exit code retains both streams", `{"return":{"pid":42}}`, `{"return":{"exited":true,"exitcode":7,"out-data":"b3V0cHV0","err-data":"ZXJyb3I="}}`, "output", "error", "", 7),
+			Entry("stderr does not replace empty stdout", `{"return":{"pid":42}}`, `{"return":{"exited":true,"exitcode":7,"err-data":"ZXJyb3I="}}`, "", "error", "", 7),
+			Entry("invalid PID", `{"return":{"pid":0}}`, "", "", "", "expected a positive PID", 0),
+			Entry("missing PID", `{"return":{}}`, "", "", "", "expected a positive PID", 0),
+			Entry("null PID", `{"return":{"pid":null}}`, "", "", "", "expected a positive PID", 0),
+			Entry("echoed request instead of a reply", `{"execute":"guest-exec","arguments":{"path":"cmd.exe"}}`, "", "", "", "no return value", 0),
+			Entry("negative exit code", `{"return":{"pid":42}}`, `{"return":{"exited":true,"exitcode":-1}}`, "", "", "invalid exit code", 0),
+			Entry("guest-exec error", `{"error":{"class":"GenericError","desc":"command not found"}}`, "", "", "", "command not found", 0),
+			Entry("guest-exec-status error", `{"return":{"pid":42}}`, `{"error":{"class":"GenericError","desc":"PID not found"}}`, "", "", "PID not found", 0),
+			Entry("missing return value", `{}`, "", "", "", "no return value", 0),
+			Entry("malformed JSON", `not-json`, "", "", "", "reading OpenVMM guest agent response", 0),
+			Entry("invalid base64", `{"return":{"pid":42}}`, `{"return":{"exited":true,"exitcode":0,"out-data":"!!!"}}`, "", "", "illegal base64", 0),
+			Entry("invalid stderr base64", `{"return":{"pid":42}}`, `{"return":{"exited":true,"exitcode":0,"err-data":"!!!"}}`, "", "", "illegal base64", 0),
+		)
+
+		It("times out when the guest agent does not respond", func() {
+			manager := newRunningManager()
+			startGuestAgent(manager, func(conn net.Conn, decoder *json.Decoder) {
+				var request json.RawMessage
+				Expect(decoder.Decode(&request)).To(Succeed())
+				Expect(decoder.Decode(&request)).To(MatchError(io.EOF))
+			})
+
+			start := time.Now()
+			_, _, err := manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, 1)
+			var netErr net.Error
+			Expect(errors.As(err, &netErr)).To(BeTrue())
+			Expect(netErr.Timeout()).To(BeTrue())
+			Expect(time.Since(start)).To(BeNumerically("<", 1500*time.Millisecond))
+		})
+
+		It("times out polling a command that does not exit", func() {
+			manager := newRunningManager()
+			startGuestAgent(manager, func(conn net.Conn, decoder *json.Decoder) {
+				var request json.RawMessage
+				Expect(decoder.Decode(&request)).To(Succeed())
+				_, err := io.WriteString(conn, "{\"return\":{\"pid\":42}}\n")
+				Expect(err).ToNot(HaveOccurred())
+				for {
+					err := decoder.Decode(&request)
+					if errors.Is(err, io.EOF) {
+						return
+					}
+					Expect(err).ToNot(HaveOccurred())
+					_, err = io.WriteString(conn, "{\"return\":{\"exited\":false}}\n")
+					Expect(err).ToNot(HaveOccurred())
+				}
+			})
+
+			start := time.Now()
+			_, _, err := manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, 1)
+			Expect(err).To(MatchError(ContainSubstring("Timed out waiting for guest pid [42]")))
+			Expect(time.Since(start)).To(BeNumerically("<", 1500*time.Millisecond))
+		})
+
+		It("bounds waiting for another Exec call by the caller's timeout", func() {
+			manager := newRunningManager()
+			manager.guestExecLock <- struct{}{}
+			defer func() { <-manager.guestExecLock }()
+
+			start := time.Now()
+			_, _, err := manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, 1)
+			Expect(err).To(MatchError(ContainSubstring("waiting for OpenVMM guest agent")))
+			Expect(time.Since(start)).To(BeNumerically("<", 1500*time.Millisecond))
+		})
+
+		It("reports a disconnected guest agent instead of successful empty output", func() {
+			manager := newRunningManager()
+			startGuestAgent(manager, func(conn net.Conn, decoder *json.Decoder) {
+				var request json.RawMessage
+				Expect(decoder.Decode(&request)).To(Succeed())
+			})
+
+			_, _, err := manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, 2)
+			Expect(errors.Is(err, io.EOF)).To(BeTrue())
+		})
+
+		It("rejects an invalid timeout without connecting", func() {
+			manager := newRunningManager()
+			for _, timeout := range []int32{0, -1} {
+				_, _, err := manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, timeout)
+				Expect(err).To(MatchError("guest execution timeout must be positive"))
+			}
+		})
+
+		It("reports an unavailable socket", func() {
+			manager := newRunningManager()
+			_, _, err := manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, 1)
+			Expect(err).To(MatchError(ContainSubstring("connecting to OpenVMM guest agent")))
+		})
+
+		It("does not execute in a different or stopped domain", func() {
+			manager := newRunningManager()
+			_, _, err := manager.Exec("other-domain", "cmd.exe", nil, 1)
+			Expect(err).To(MatchError(ContainSubstring("is not running")))
+			manager.state = openVMMStopped
+			_, _, err = manager.Exec(manager.domain.Spec.Name, "cmd.exe", nil, 1)
+			Expect(err).To(MatchError(ContainSubstring("is not running")))
+		})
 	})
 })
