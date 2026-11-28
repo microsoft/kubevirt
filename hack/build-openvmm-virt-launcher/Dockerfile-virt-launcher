@@ -81,10 +81,12 @@ RUN cp /usr/share/kube-virt/virt-launcher/qemu.conf /etc/libvirt/
 RUN cp /usr/share/kube-virt/virt-launcher/virtqemud.conf /etc/libvirt/
 RUN cp /usr/share/kube-virt/virt-launcher/nsswitch.conf /etc/
 
-# Copy OpenVMM executable from the host
+# Copy OpenVMM executable and UEFI executable from the host
 RUN mkdir -p /openvmm
 COPY hack/build-openvmm-virt-launcher/openvmm/openvmm /usr/bin/openvmm
 RUN chmod 0755 /usr/bin/openvmm
+COPY hack/build-openvmm-virt-launcher/openvmm/MSVM.fd /openvmm/MSVM.fd
+COPY hack/build-openvmm-virt-launcher/openvmm/uefi-templates /openvmm/uefi-templates
 
 RUN ls /usr/bin/virt-launcher
 

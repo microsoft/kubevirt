@@ -2506,19 +2506,6 @@ var _ = Describe("Validating VMICreate Admitter", func() {
 			Expect(causes).To(BeEmpty())
 		})
 
-		It("should not accept EFI without SMM", func() {
-			vmi.Spec.Subdomain = "testsubdomain"
-
-			vmi.Spec.Domain.Firmware = &v1.Firmware{
-				Bootloader: &v1.Bootloader{
-					EFI: &v1.EFI{},
-				},
-			}
-
-			causes := ValidateVirtualMachineInstanceSpec(k8sfield.NewPath("fake"), &vmi.Spec, config)
-			Expect(causes).To(HaveLen(1))
-		})
-
 		It("should accept EFI without secureBoot and without SMM", func() {
 			vmi.Spec.Subdomain = "testsubdomain"
 

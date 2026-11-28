@@ -58,9 +58,12 @@ import (
 )
 
 const (
-	openVMMBinaryPath = "/usr/bin/openvmm"
-	openVMMConsoleDir = "/var/run/kubevirt-private"
-	openVMMStderrFile = "openvmm.stderr.log"
+	openVMMBinaryPath              = "/usr/bin/openvmm"
+	openVMMUEFIFirmwarePath        = "/openvmm/MSVM.fd"
+	openVMMX64UEFITemplatePath     = "/openvmm/uefi-templates/x64.json"
+	openVMMAArch64UEFITemplatePath = "/openvmm/uefi-templates/aarch64.json"
+	openVMMConsoleDir              = "/var/run/kubevirt-private"
+	openVMMStderrFile              = "openvmm.stderr.log"
 )
 
 type openVMMState uint8
@@ -256,16 +259,21 @@ func (l *OpenVMMDomainManager) linkImageVolumeFilePaths(vmi *v1.VirtualMachineIn
 }
 
 func (l *OpenVMMDomainManager) buildDomainAndCommand(vmi *v1.VirtualMachineInstance, options *cmdv1.VirtualMachineOptions) (*api.Domain, []string, error) {
-	if vmi.Spec.Domain.Firmware == nil || vmi.Spec.Domain.Firmware.KernelBoot == nil || vmi.Spec.Domain.Firmware.KernelBoot.Container == nil {
-		return nil, nil, fmt.Errorf("OpenVMM requires an external kernel boot container")
-	}
-	kernelBoot := vmi.Spec.Domain.Firmware.KernelBoot
-	if kernelBoot.Container.KernelPath == "" {
-		return nil, nil, fmt.Errorf("OpenVMM requires an external kernel path")
-	}
-	kernelPath := l.kernelPath(kernelBoot.Container.KernelPath)
-	if _, err := os.Stat(kernelPath); err != nil {
-		return nil, nil, fmt.Errorf("failed to access kernel at %s: %w", kernelPath, err)
+	uefiBoot := vmi.IsBootloaderEFI()
+	var kernelBoot *v1.KernelBoot
+	var kernelPath string
+	if !uefiBoot {
+		if vmi.Spec.Domain.Firmware == nil || vmi.Spec.Domain.Firmware.KernelBoot == nil || vmi.Spec.Domain.Firmware.KernelBoot.Container == nil {
+			return nil, nil, fmt.Errorf("OpenVMM requires an external kernel boot container")
+		}
+		kernelBoot = vmi.Spec.Domain.Firmware.KernelBoot
+		if kernelBoot.Container.KernelPath == "" {
+			return nil, nil, fmt.Errorf("OpenVMM requires an external kernel path")
+		}
+		kernelPath = l.kernelPath(kernelBoot.Container.KernelPath)
+		if _, err := os.Stat(kernelPath); err != nil {
+			return nil, nil, fmt.Errorf("failed to access kernel at %s: %w", kernelPath, err)
+		}
 	}
 
 	disks, err := l.disks(vmi)
@@ -287,7 +295,7 @@ func (l *OpenVMMDomainManager) buildDomainAndCommand(vmi *v1.VirtualMachineInsta
 			Type:   "openvmm",
 			Name:   api.VMINamespaceKeyFunc(vmi),
 			UUID:   string(vmi.UID),
-			OS:     api.OS{Kernel: kernelPath, KernelArgs: kernelBoot.KernelArgs},
+			OS:     api.OS{Kernel: kernelPath},
 			Memory: api.Memory{Value: uint64(memoryMiB), Unit: "MiB"},
 			VCPU:   &api.VCPU{CPUs: uint32(processorCount)},
 			CPU:    api.CPU{Topology: topology},
@@ -300,6 +308,11 @@ func (l *OpenVMMDomainManager) buildDomainAndCommand(vmi *v1.VirtualMachineInsta
 	for _, disk := range disks {
 		domain.Spec.Devices.Disks = append(domain.Spec.Devices.Disks, disk.disk)
 	}
+	if uefiBoot {
+		domain.Spec.OS.BootLoader = &api.Loader{Path: openVMMUEFIFirmwarePath}
+	} else {
+		domain.Spec.OS.KernelArgs = kernelBoot.KernelArgs
+	}
 	domain.SetState(api.Running, api.ReasonUnknown)
 
 	consolePath := filepath.Join(l.consoleDir, string(vmi.UID), "virt-serial0")
@@ -307,11 +320,29 @@ func (l *OpenVMMDomainManager) buildDomainAndCommand(vmi *v1.VirtualMachineInsta
 		return nil, nil, fmt.Errorf("failed to create OpenVMM console directory: %w", err)
 	}
 
-	args := []string{
-		"--kernel", kernelPath,
+	args := []string{}
+	if uefiBoot {
+		args = append(args, "--uefi", "--uefi-firmware", openVMMUEFIFirmwarePath)
+		secureBoot := vmi.Spec.Domain.Firmware.Bootloader.EFI.SecureBoot
+		if secureBoot == nil || *secureBoot {
+			var templatePath string
+			switch vmi.Spec.Architecture {
+			case "amd64":
+				templatePath = openVMMX64UEFITemplatePath
+			case "arm64":
+				templatePath = openVMMAArch64UEFITemplatePath
+			default:
+				return nil, nil, fmt.Errorf("OpenVMM secure boot does not support architecture %q", vmi.Spec.Architecture)
+			}
+			args = append(args, "--secure-boot", "--custom-uefi-json", templatePath)
+		}
+	} else {
+		args = append(args, "--kernel", kernelPath)
+	}
+	args = append(args,
 		"--processors", strconv.FormatUint(uint64(processorCount), 10),
 		"--memory", fmt.Sprintf("%dM", memoryMiB),
-	}
+	)
 	hasVMBusDisks := false
 	hasVirtioDisks := false
 	for _, disk := range disks {
@@ -346,7 +377,7 @@ func (l *OpenVMMDomainManager) buildDomainAndCommand(vmi *v1.VirtualMachineInsta
 			)
 		}
 	}
-	if kernelBoot.KernelArgs != "" {
+	if !uefiBoot && kernelBoot.KernelArgs != "" {
 		args = append(args, "-c", kernelBoot.KernelArgs)
 	}
 
