@@ -23,10 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -357,13 +359,21 @@ func (l *OpenVMMDomainManager) buildDomainAndCommand(vmi *v1.VirtualMachineInsta
 		if err != nil {
 			return nil, nil, err
 		}
-		if !hasVirtioDisks {
-			args = append(args, "--pcie-root-complex", "rc0")
+		networkBackend, err := openVMMNetworkBackend(domain, tapName)
+		if err != nil {
+			return nil, nil, err
 		}
-		args = append(args,
-			"--pcie-root-port", "rc0:net0",
-			"--virtio-net", fmt.Sprintf("pcie_port=net0:tap:%s", tapName),
-		)
+		if vmi.Spec.Domain.Devices.Interfaces[0].Model == v1.VMBus {
+			args = append(args, "--net", networkBackend)
+		} else {
+			if !hasVirtioDisks {
+				args = append(args, "--pcie-root-complex", "rc0")
+			}
+			args = append(args,
+				"--pcie-root-port", "rc0:net0",
+				"--virtio-net", "pcie_port=net0:"+networkBackend,
+			)
+		}
 	}
 	args = append(args, "--com1", "listen="+consolePath)
 
@@ -391,6 +401,18 @@ func (l *OpenVMMDomainManager) prepareProvisioningMedia(vmi *v1.VirtualMachineIn
 		return fmt.Errorf("creating sysprep disks failed: %w", err)
 	}
 	return nil
+}
+
+func openVMMNetworkBackend(domain *api.Domain, tapName string) (string, error) {
+	if len(domain.Spec.Devices.Interfaces) != 1 || domain.Spec.Devices.Interfaces[0].MAC == nil {
+		return "", fmt.Errorf("network phase 2 did not provide a MAC address")
+	}
+	mac, err := net.ParseMAC(domain.Spec.Devices.Interfaces[0].MAC.MAC)
+	if err != nil {
+		return "", fmt.Errorf("network phase 2 provided an invalid MAC address: %w", err)
+	}
+	openVMMMAC := strings.ToUpper(strings.ReplaceAll(mac.String(), ":", "-"))
+	return fmt.Sprintf("mac=%s:tap:%s", openVMMMAC, tapName), nil
 }
 
 func openVMMCPUTopology(vmi *v1.VirtualMachineInstance) (*api.CPUTopology, uint32) {

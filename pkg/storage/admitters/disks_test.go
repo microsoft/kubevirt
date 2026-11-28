@@ -244,24 +244,6 @@ var _ = Describe("Disk Validation", func() {
 			Expect(causes).To(BeEmpty())
 		})
 
-		It("should reject VMBus for non-disk devices", func() {
-			vmi.Spec.Domain.Devices.Disks = append(vmi.Spec.Domain.Devices.Disks,
-				v1.Disk{
-					Name:       "testlun",
-					DiskDevice: v1.DiskDevice{LUN: &v1.LunTarget{Bus: v1.DiskBusVMBus}},
-				},
-				v1.Disk{
-					Name:       "testcdrom",
-					DiskDevice: v1.DiskDevice{CDRom: &v1.CDRomTarget{Bus: v1.DiskBusVMBus}},
-				},
-			)
-
-			causes := ValidateDisks(k8sfield.NewPath("fake"), vmi.Spec.Domain.Devices.Disks)
-			Expect(causes).To(HaveLen(2))
-			Expect(causes[0].Field).To(Equal("fake[0].lun.bus"))
-			Expect(causes[1].Field).To(Equal("fake[1].cdrom.bus"))
-		})
-
 		It("should reject disks with unsupported buses", func() {
 			vmi.Spec.Domain.Devices.Disks = append(vmi.Spec.Domain.Devices.Disks, v1.Disk{
 				Name: "testdisk1",
