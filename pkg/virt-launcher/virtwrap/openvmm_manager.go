@@ -53,7 +53,7 @@ import (
 )
 
 const (
-	openVMMBinaryPath = "/openvmm/openvmm"
+	openVMMBinaryPath = "/usr/bin/openvmm"
 	openVMMConsoleDir = "/var/run/kubevirt-private"
 	openVMMStderrFile = "openvmm.stderr.log"
 )
