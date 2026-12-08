@@ -116,7 +116,7 @@ type LauncherClient interface {
 	GetGuestInfo() (*v1.VirtualMachineInstanceGuestAgentInfo, error)
 	GetUsers() (v1.VirtualMachineInstanceGuestOSUserList, error)
 	GetFilesystems() (v1.VirtualMachineInstanceFileSystemList, error)
-	Exec(string, string, []string, int32) (int, string, error)
+	Exec(string, string, []string, int32) (int, string, string, error)
 	Ping() error
 	GuestPing(string, int32) error
 	Close()
@@ -721,8 +721,8 @@ func (c *VirtLauncherClient) GetFilesystems() (v1.VirtualMachineInstanceFileSyst
 	return filesystemList, nil
 }
 
-// Exec the command with args on the guest and return the resulting status code, stdOut and error
-func (c *VirtLauncherClient) Exec(domainName, command string, args []string, timeoutSeconds int32) (int, string, error) {
+// Exec the command with args on the guest and return the resulting status code, stdOut, stdErr and error
+func (c *VirtLauncherClient) Exec(domainName, command string, args []string, timeoutSeconds int32) (int, string, string, error) {
 	request := &cmdv1.ExecRequest{
 		DomainName:     domainName,
 		Command:        command,
@@ -731,6 +731,7 @@ func (c *VirtLauncherClient) Exec(domainName, command string, args []string, tim
 	}
 	exitCode := -1
 	stdOut := ""
+	stdErr := ""
 
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
@@ -741,14 +742,13 @@ func (c *VirtLauncherClient) Exec(domainName, command string, args []string, tim
 	defer cancel()
 
 	resp, err := c.v1client.Exec(ctx, request)
-	if resp == nil {
-		return exitCode, stdOut, err
+
+	if resp != nil {
+		exitCode = int(resp.ExitCode)
+		stdOut = resp.StdOut
+		stdErr = resp.StdErr
 	}
-
-	exitCode = int(resp.ExitCode)
-	stdOut = resp.StdOut
-
-	return exitCode, stdOut, err
+	return exitCode, stdOut, stdErr, handleError(err, "Exec", resp.GetResponse())
 }
 
 func (c *VirtLauncherClient) GuestPing(domainName string, timeoutSeconds int32) error {
